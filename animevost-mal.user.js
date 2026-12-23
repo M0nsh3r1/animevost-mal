@@ -1,8 +1,12 @@
 // ==UserScript==
 // @name         Animevost → MyAnimeList
 // @namespace    animevost-mal
-// @version      2.2
+// @version      2.5
 // @description  Находит аниме на MAL, отмечает серии прямо на странице, темы оформления для animevost
+// @homepageURL  https://github.com/M0nsh3r1/animevost-mal
+// @supportURL   https://github.com/M0nsh3r1/animevost-mal/issues
+// @updateURL    https://raw.githubusercontent.com/M0nsh3r1/animevost-mal/main/animevost-mal.user.js
+// @downloadURL  https://raw.githubusercontent.com/M0nsh3r1/animevost-mal/main/animevost-mal.user.js
 // @match        https://animevost.org/*
 // @run-at       document-start
 // @noframes
@@ -10,6 +14,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_deleteValue
+// @grant        GM_listValues
+// @grant        GM_info
 // @grant        GM_registerMenuCommand
 // @connect      api.jikan.moe
 // @connect      api.myanimelist.net
@@ -22,6 +28,81 @@
   const REDIRECT = 'https://animevost.org/mal-auth';
   const JIKAN = 'https://api.jikan.moe/v4/anime';
   const TOKEN_URL = 'https://myanimelist.net/v1/oauth2/token';
+
+  /* =====================================================================
+   *  ХРАНИЛИЩЕ И РЕЗЕРВНАЯ КОПИЯ
+   *  Настройки (выбранные тайтлы, сдвиги серий, тема…) автоматически
+   *  дублируются в localStorage animevost.org и сами восстанавливаются, если
+   *  хранилище Tampermonkey пустое (например, после переустановки).
+   *  Токены и Client Secret НИКОГДА не копируются: сайт может читать свой localStorage.
+   * ===================================================================== */
+  const VERSION = (typeof GM_info !== 'undefined' && GM_info.script && GM_info.script.version) || '?';
+  const BK_KEY = 'mal-backup-v1';
+  const BK_FIXED = ['theme', 'recolor', 'enabled', 'wpos', 'wmode', 'whide', 'mal_client_id'];
+  const isBk = (k) => BK_FIXED.includes(k) || /^(map|off):\d+$/.test(k);
+  const okVal = (k, v) => (/^(map|off):/.test(k) ? Number.isFinite(v)
+    : ['recolor', 'enabled', 'whide'].includes(k) ? typeof v === 'boolean' : typeof v === 'string');
+
+  function bkSnapshot() {
+    const d = {};
+    GM_listValues().filter(isBk).forEach((k) => { d[k] = GM_getValue(k); });
+    return d;
+  }
+  let bkTimer;
+  function bkMirror() {
+    clearTimeout(bkTimer);
+    bkTimer = setTimeout(() => {
+      try {
+        const d = bkSnapshot();
+        if (!Object.keys(d).length) return;           // пустое хранилище не затирает копию
+        localStorage.setItem(BK_KEY, JSON.stringify({ v: 1, t: Date.now(), d }));
+      } catch (e) { /* ignore */ }
+    }, 400);
+  }
+  const sv = (k, v) => { GM_setValue(k, v); if (isBk(k)) bkMirror(); };
+  const dv = (k) => { GM_deleteValue(k); if (isBk(k)) bkMirror(); };
+
+  let RESTORED = 0;
+  (function restore() {
+    try {
+      if (GM_listValues().some(isBk)) return;          // данные на месте — восстанавливать нечего
+      const b = JSON.parse(localStorage.getItem(BK_KEY) || 'null');
+      if (!b || !b.d) return;
+      Object.entries(b.d).forEach(([k, v]) => { if (isBk(k) && okVal(k, v)) { GM_setValue(k, v); RESTORED++; } });
+    } catch (e) { /* ignore */ }
+  })();
+  bkMirror();
+
+  function exportBackup() {
+    const data = { app: 'animevost-mal', version: VERSION, date: new Date().toISOString(), data: bkSnapshot() };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'animevost-mal-backup-' + data.date.slice(0, 10) + '.json';
+    document.body.append(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+  function importBackup() {
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.accept = '.json,application/json';
+    inp.addEventListener('change', async () => {
+      const f = inp.files && inp.files[0];
+      if (!f) return;
+      try {
+        const j = JSON.parse(await f.text());
+        const d = j && j.data;
+        if (!d || typeof d !== 'object') throw new Error('в файле нет данных');
+        const keys = Object.keys(d).filter((k) => isBk(k) && okVal(k, d[k]));
+        if (!keys.length) throw new Error('в файле нет подходящих записей');
+        if (!confirm('Загрузить из копии записей: ' + keys.length + '?\nТекущие значения с теми же ключами будут заменены.')) return;
+        keys.forEach((k) => GM_setValue(k, d[k]));
+        bkMirror();
+        alert('Готово, страница перезагрузится.');
+        location.reload();
+      } catch (e) { alert('Не удалось прочитать файл: ' + e.message); }
+    });
+    inp.click();
+  }
 
   /* =====================================================================
    *  ТЕМЫ  (применяются сразу, до отрисовки страницы — без «мигания»)
@@ -130,20 +211,126 @@
     .shortstoryFuter strong{color:var(--m-tx2)!important}
     #nexttime{background:var(--m-bg3)!important;color:var(--m-tx)!important;border-color:var(--m-bd)!important;text-shadow:none!important}
     #rulesComment a,#newComment p{color:var(--m-tx2)!important;border-color:var(--m-bd)!important}
+
+    /* ---- главная и списки: убрать «контур», перекрасить названия ---- */
+    .present{background:var(--m-bg2)!important;border-color:var(--m-bd)!important;color:var(--m-tx2)!important}
+    .present h1{color:var(--m-tx)!important}
+    .present p,.present b,.present strong{color:var(--m-tx2)!important}
+    #stext{background:var(--m-bg2)!important;border:1px solid var(--m-bd)!important;border-radius:6px;color:var(--m-tx2)!important}
+    #stext a,#news_set_sort a{color:var(--m-lk)!important}
+    #stext,#stext *,.present,.present *,.shortstoryHead *{text-shadow:none!important;-webkit-text-stroke:0!important}
+    .shortstoryHead h1,.shortstoryHead h2{text-shadow:none!important;-webkit-text-stroke:0!important}
+    .shortstoryHead h2 a{color:var(--m-tx)!important;background:none!important}
+    .shortstoryHead h2 a:hover{color:var(--m-lk)!important}
+
+    /* ---- стрелка у названия: старую прячем, рисуем свою без контура ---- */
+    .shortstoryHead h1,.shortstoryHead h2,.shortstoryHead h1 a,.shortstoryHead h2 a,
+    .shortstoryHead::before,.shortstoryHead::after,
+    .shortstoryHead h1::before,.shortstoryHead h1::after,
+    .shortstoryHead h2::before,.shortstoryHead h2::after{background-image:none!important}
+    .shortstoryHead h1,.shortstoryHead h2{padding-left:14px!important}
+    mal-chev{display:inline-block!important}
+
+    /* ---- «Это аниме состоит из» ---- */
+    .title_spoiler{background:var(--m-bg3)!important;border:1px solid var(--m-bd)!important;border-radius:4px 4px 0 0;color:var(--m-tx)!important;text-shadow:none!important}
+    .title_spoiler a{color:var(--m-lk)!important;text-shadow:none!important}
+    .text_spoiler{background:var(--m-bg3)!important;border:1px solid var(--m-bd)!important;border-top:0!important;border-radius:0 0 4px 4px;color:var(--m-tx2)!important;text-shadow:none!important}
+    .text_spoiler li,.text_spoiler li::marker{color:var(--m-tx2)!important}
+    .text_spoiler a{color:var(--m-lk)!important}
+
+    /* ---- «нестабильный релиз» ---- */
+    .miniInfo{background:rgba(229,72,77,.14)!important;border:1px solid rgba(229,72,77,.5)!important;border-radius:6px;color:#ff9b9e!important;text-shadow:none!important}
+    .miniInfo *{color:inherit!important;text-shadow:none!important}
+
+    /* ---- кнопки «Смотреть» / «Вернуться» ---- */
+    .shortstoryFuter form a{background:linear-gradient(var(--m-b1),var(--m-b2))!important;border:1px solid var(--m-bb)!important;border-radius:6px;color:var(--m-btx)!important;text-shadow:none!important;box-shadow:none!important}
+    .shortstoryFuter form a:hover{filter:brightness(1.12)}
+
+    /* ---- переключатель страниц ---- */
+    .block_2{background:transparent!important}
+    .block_3,.block_5{background:none!important}
+    .block_4{background:var(--m-bg2)!important;border:1px solid var(--m-bd)!important;border-radius:6px;color:var(--m-tx2)!important;text-shadow:none!important}
+    .block_4 a,.block_4 span{display:inline-block;padding:2px 8px;margin:1px 2px;border-radius:4px;border:1px solid var(--m-bd)!important;background:var(--m-bg3)!important;color:var(--m-lk)!important;text-shadow:none!important;box-shadow:none!important}
+    .block_4 a:hover{background:var(--m-ac)!important;border-color:var(--m-ac)!important;color:#fff!important}
+    .block_4 span{background:var(--m-ac)!important;border-color:var(--m-ac)!important;color:#fff!important}
+    .block_4 span.nav_ext{background:none!important;border-color:transparent!important;color:var(--m-tx2)!important}
   `;
+
+  // «стрелка» у названия вместо старой картинки с контуром (в светлой теме скрыта)
+  const CHEVRON_CSS = `
+    mal-chev{display:none;vertical-align:middle;width:26px;height:34px;margin:-6px 14px -6px 0;background:var(--m-ac);clip-path:polygon(0 0,42% 0,100% 50%,42% 100%,0 100%,58% 50%);pointer-events:none}
+  `;
+
+  /* ---------- кнопка-виджет в углу (на всех страницах сайта) ---------- */
+  const WIDGET_CSS = `
+    .mal-w{position:fixed;z-index:2147483000;font:13px/1.4 Arial,sans-serif;color:var(--m-tx,#222);text-shadow:none}
+    .mal-w *{box-sizing:border-box;text-shadow:none!important}
+    .mal-w.bar{position:absolute}
+    .mal-w.bar .mal-w-pop{right:0;top:38px}
+    .mal-w.tr{top:10px;right:14px}.mal-w.tl{top:10px;left:14px}
+    .mal-w.br{bottom:14px;right:14px}.mal-w.bl{bottom:14px;left:14px}
+    .mal-w .mal-w-btn{width:34px;height:30px;padding:0;border-radius:8px;border:1px solid var(--m-bb,#bbb);background:linear-gradient(var(--m-b1,#fff),var(--m-b2,#e6e6e6));color:var(--m-btx,#444);font:bold 15px/28px Arial,sans-serif;letter-spacing:1px;cursor:pointer;opacity:.7}
+    .mal-w .mal-w-btn:hover,.mal-w.open .mal-w-btn{opacity:1}
+    .mal-w.off .mal-w-btn{filter:grayscale(1);opacity:.45}
+    .mal-w .mal-w-pop{display:none;position:absolute;width:272px;padding:10px 12px;border-radius:10px;border:1px solid var(--m-bd,#ccc);background:var(--m-bg2,#fff);color:var(--m-tx,#222);box-shadow:0 8px 24px rgba(0,0,0,.4)}
+    .mal-w.open .mal-w-pop{display:block}
+    .mal-w.tr .mal-w-pop,.mal-w.br .mal-w-pop{right:0}
+    .mal-w.tl .mal-w-pop,.mal-w.bl .mal-w-pop{left:0}
+    .mal-w.tr .mal-w-pop,.mal-w.tl .mal-w-pop{top:38px}
+    .mal-w.br .mal-w-pop,.mal-w.bl .mal-w-pop{bottom:38px}
+    .mal-w .mal-w-title{font-weight:bold;font-size:14px;margin-bottom:6px;color:var(--m-tx,#222)}
+    .mal-w .mal-w-row{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:7px 0;color:var(--m-tx,#222)}
+    .mal-w .mal-w-b{padding:3px 8px;border-radius:5px;border:1px solid var(--m-bd,#bbb);background:var(--m-in,#fff);color:var(--m-tx,#222);font-size:12px;cursor:pointer}
+    .mal-w .mal-w-b:hover{filter:brightness(1.12)}
+    .mal-w .mal-w-title small{font-weight:normal;color:var(--m-tx2,#777);font-size:11px;margin-left:6px}
+    .mal-w .mal-w-sub{color:var(--m-tx2,#777);font-size:11px;margin-top:8px}
+    .mal-w .mal-w-sub a{color:var(--m-lk,#06c)!important;text-decoration:none}
+    .mal-w select{max-width:140px;padding:2px 4px;border:1px solid var(--m-bd,#bbb);border-radius:4px;background:var(--m-in,#fff);color:var(--m-tx,#222);font-size:12px}
+    .mal-w .mal-sw{position:relative;width:38px;height:20px;flex:none}
+    .mal-w .mal-sw input{position:absolute;inset:0;width:100%;height:100%;margin:0;opacity:0;cursor:pointer;z-index:1}
+    .mal-w .mal-sw i{position:absolute;inset:0;border-radius:20px;background:#777;transition:background .15s}
+    .mal-w .mal-sw i::after{content:'';position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .15s}
+    .mal-w .mal-sw input:checked+i{background:var(--m-ac,#f0a020)}
+    .mal-w .mal-sw input:checked+i::after{left:20px}
+  `;
+
+  const ENABLED = GM_getValue('enabled', true) !== false;
+  const themeKey = () => (THEMES[GM_getValue('theme', 'light')] ? GM_getValue('theme', 'light') : 'light');
 
   const themeStyle = document.createElement('style');
   themeStyle.id = 'mal-theme';
   (document.head || document.documentElement).append(themeStyle);
 
   function applyTheme() {
-    const key = THEMES[GM_getValue('theme', 'light')] ? GM_getValue('theme', 'light') : 'light';
+    if (!ENABLED) { themeStyle.textContent = ''; return; }   // скрипт выключен — сайт как был
+    const key = themeKey();
     const recolor = GM_getValue('recolor', true);
-    let css = ':root{' + Object.entries(THEMES[key].v).map(([k, v]) => '--m-' + k + ':' + v).join(';') + '}' + PANEL_CSS;
+    let css = ':root{' + Object.entries(THEMES[key].v).map(([k, v]) => '--m-' + k + ':' + v).join(';') + '}' + PANEL_CSS + CHEVRON_CSS;
     if (key !== 'light' && recolor) css += SITE_CSS;
     themeStyle.textContent = css;
   }
   applyTheme();
+
+  // стили виджета живут отдельно: кнопка должна быть видна и при выключенном скрипте
+  const widgetStyle = document.createElement('style');
+  widgetStyle.id = 'mal-widget-css';
+  widgetStyle.textContent = WIDGET_CSS;
+  (document.head || document.documentElement).append(widgetStyle);
+
+  // все элементы выбора темы (в панели и в виджете) держим синхронными
+  const themeUI = { sels: [], chks: [], lbls: [] };
+  function syncThemeUI() {
+    const k = themeKey();
+    themeUI.sels.forEach((s) => { s.value = k; });
+    themeUI.chks.forEach((c) => { c.checked = GM_getValue('recolor', true); });
+    themeUI.lbls.forEach((l) => { l.style.display = k === 'light' ? 'none' : ''; });
+  }
+  function bindThemeControls(sel, chk, lbl) {
+    themeUI.sels.push(sel); themeUI.chks.push(chk); themeUI.lbls.push(lbl);
+    sel.addEventListener('change', () => { sv('theme', sel.value); applyTheme(); syncThemeUI(); });
+    chk.addEventListener('change', () => { sv('recolor', chk.checked); applyTheme(); syncThemeUI(); });
+    syncThemeUI();
+  }
 
   /* ---------- утилиты ---------- */
   const gm = (opts) => new Promise((resolve, reject) => {
@@ -179,12 +366,12 @@
 
   function setupClientId() {
     const v = prompt('Client ID приложения MAL:', GM_getValue('mal_client_id', ''));
-    if (v !== null) { GM_setValue('mal_client_id', v.trim()); location.reload(); }
+    if (v !== null) { sv('mal_client_id', v.trim()); location.reload(); }
   }
 
   function setupSecret() {
     const v = prompt('Client Secret приложения MAL (оставьте пустым, если тип приложения "other"):', GM_getValue('mal_client_secret', ''));
-    if (v !== null) { GM_setValue('mal_client_secret', v.trim()); alert('Сохранено. Теперь нажмите «Войти в MAL» ещё раз.'); }
+    if (v !== null) { sv('mal_client_secret', v.trim()); alert('Сохранено. Теперь нажмите «Войти в MAL» ещё раз.'); }
   }
 
   function clientAuth() {
@@ -212,7 +399,7 @@
     if (!cid) { setupClientId(); return; }
     const verifier = rand(100);
     const state = rand(16);
-    GM_setValue('mal_pkce', { verifier, state, back: location.href });
+    sv('mal_pkce', { verifier, state, back: location.href });
     location.href = 'https://myanimelist.net/v1/oauth2/authorize?' + form({
       response_type: 'code',
       client_id: cid,
@@ -224,7 +411,7 @@
   }
 
   function saveTok(t) {
-    GM_setValue('mal_tok', {
+    sv('mal_tok', {
       access_token: t.access_token,
       refresh_token: t.refresh_token,
       expires_at: Date.now() + (t.expires_in || 3600) * 1000 - 60000,
@@ -255,7 +442,7 @@
       });
       if (r.status !== 200) throw new Error('token ' + r.status + ' ' + r.responseText + diag());
       saveTok(JSON.parse(r.responseText));
-      GM_deleteValue('mal_pkce');
+      dv('mal_pkce');
       msg.textContent = 'Готово, возвращаю на страницу…';
       location.href = saved.back || 'https://animevost.org/';
     } catch (e) {
@@ -266,7 +453,17 @@
   GM_registerMenuCommand('MAL: ввести Client ID', setupClientId);
   GM_registerMenuCommand('MAL: ввести Client Secret', setupSecret);
   GM_registerMenuCommand('MAL: войти', login);
-  GM_registerMenuCommand('MAL: выйти', () => { GM_deleteValue('mal_tok'); location.reload(); });
+  GM_registerMenuCommand('MAL: выйти', () => { dv('mal_tok'); location.reload(); });
+  GM_registerMenuCommand('Кнопка: скрывать на страницах аниме (вкл / выкл)', () => {
+    const v = !GM_getValue('whide', false); sv('whide', v);
+    alert('Скрывать кнопку на страницах аниме: ' + (v ? 'ВКЛ' : 'ВЫКЛ') + '. Применится после перезагрузки страницы.');
+  });
+  GM_registerMenuCommand('Кнопка: режим «угол / шапка у поиска»', () => {
+    const v = GM_getValue('wmode', 'float') === 'bar' ? 'float' : 'bar'; sv('wmode', v); location.reload();
+  });
+  GM_registerMenuCommand('Копия настроек: сохранить в файл', exportBackup);
+  GM_registerMenuCommand('Копия настроек: загрузить из файла', importBackup);
+  GM_registerMenuCommand('Скрипт: включить / выключить', () => { sv('enabled', !ENABLED); location.reload(); });
 
   async function refreshTok() {
     const t = GM_getValue('mal_tok');
@@ -281,7 +478,7 @@
         refresh_token: t.refresh_token,
       }, clientAuth())),
     });
-    if (r.status !== 200) { GM_deleteValue('mal_tok'); throw new Error('not-auth'); }
+    if (r.status !== 200) { dv('mal_tok'); throw new Error('not-auth'); }
     saveTok(JSON.parse(r.responseText));
     return GM_getValue('mal_tok');
   }
@@ -308,8 +505,118 @@
   /* =====================================================================
    *  ОСНОВНАЯ ЧАСТЬ (после загрузки DOM)
    * ===================================================================== */
+  // страница тайтла: здесь уже есть панель MAL, плеер и серии
+  function isAnimePage() {
+    return !!document.querySelector('.shortstoryHead h1') && /\/(\d+)-/.test(location.pathname);
+  }
+  const getMode = () => (GM_getValue('wmode', 'float') === 'bar' ? 'bar' : 'float');
+
+  function buildWidget() {
+    if (document.querySelector('.mal-w')) return;
+    if (ENABLED && GM_getValue('whide', false) && isAnimePage()) return;   // скрыто на страницах аниме
+
+    const POS = [['tr', '↗ справа сверху'], ['tl', '↖ слева сверху'], ['br', '↘ справа снизу'], ['bl', '↙ слева снизу']];
+    const curPos = () => { const p = GM_getValue('wpos', 'tr'); return POS.some(([k]) => k === p) ? p : 'tr'; };
+
+    const root = h('div', { class: 'mal-w' });
+    const btn = h('button', { class: 'mal-w-btn', type: 'button', title: 'Animevost → MAL: настройки', text: '•••' });
+
+    // раскладка: в углу экрана (fixed) или рядом с поиском в шапке сайта (absolute, считается по положению поиска)
+    function layout() {
+      const open = root.classList.contains('open');
+      let mode = getMode();
+      const box = document.querySelector('.topLine .search') || document.querySelector('form.search');
+      const r = box ? box.getBoundingClientRect() : null;
+      if (mode === 'bar' && (!r || !r.width)) mode = 'float';     // поиска нет — остаёмся в углу
+      root.className = 'mal-w ' + (mode === 'bar' ? 'bar' : curPos()) + (ENABLED ? '' : ' off') + (open ? ' open' : '');
+      root.style.left = root.style.top = '';
+      if (mode !== 'bar') return;
+      const W = 34, H = 30;
+      let ox = -window.scrollX, oy = -window.scrollY;
+      if (getComputedStyle(document.body).position !== 'static') {
+        const br = document.body.getBoundingClientRect();
+        ox = br.left + document.body.clientLeft; oy = br.top + document.body.clientTop;
+      }
+      let left = r.right + 8 - ox;
+      if (r.right + 8 + W > document.documentElement.clientWidth) left = r.left - 8 - W - ox;
+      root.style.left = Math.max(0, left) + 'px';
+      root.style.top = Math.max(0, r.top + (r.height - H) / 2 - oy) + 'px';
+    }
+
+    const onChk = h('input', { type: 'checkbox' });
+    onChk.checked = ENABLED;
+    onChk.addEventListener('change', () => { sv('enabled', onChk.checked); location.reload(); });
+
+    const sel = h('select', { title: 'Тема оформления' },
+      Object.entries(THEMES).map(([k, t]) => h('option', { value: k, text: t.name })));
+    const reChk = h('input', { type: 'checkbox' });
+    const reSw = h('span', { class: 'mal-sw' }, reChk, h('i'));
+    const reRow = h('div', { class: 'mal-w-row' }, h('span', { text: 'Перекрасить весь сайт' }), reSw);
+    bindThemeControls(sel, reChk, reRow);
+
+    const modeSel = h('select', { title: 'Где живёт кнопка' },
+      h('option', { value: 'float', text: 'В углу экрана' }),
+      h('option', { value: 'bar', text: 'В шапке, у поиска' }));
+    modeSel.value = getMode();
+    const posSel = h('select', { title: 'В каком углу' }, POS.map(([k, t]) => h('option', { value: k, text: t })));
+    posSel.value = curPos();
+    const posRow = h('div', { class: 'mal-w-row' }, h('span', { text: 'Угол' }), posSel);
+    const syncRows = () => { posRow.style.display = getMode() === 'bar' ? 'none' : ''; };
+    modeSel.addEventListener('change', () => { sv('wmode', modeSel.value); syncRows(); layout(); });
+    posSel.addEventListener('change', () => { sv('wpos', posSel.value); layout(); });
+
+    const hideChk = h('input', { type: 'checkbox' });
+    hideChk.checked = !!GM_getValue('whide', false);
+    hideChk.addEventListener('change', () => { sv('whide', hideChk.checked); });
+
+    const pop = h('div', { class: 'mal-w-pop' },
+      h('div', { class: 'mal-w-title' }, 'Animevost → MAL', h('small', { text: 'v' + VERSION })),
+      h('div', { class: 'mal-w-row' }, h('span', { text: 'Скрипт включён' }), h('span', { class: 'mal-sw' }, onChk, h('i'))),
+      h('div', { class: 'mal-w-row' }, h('span', { text: 'Тема' }), sel),
+      reRow,
+      h('div', { class: 'mal-w-row' }, h('span', { text: 'Кнопка' }), modeSel),
+      posRow,
+      h('div', { class: 'mal-w-row', title: 'На странице тайтла уже есть панель MAL, плеер и серии — кнопка там не нужна. Применится при следующей загрузке страницы. Вернуть можно в меню Tampermonkey.' },
+        h('span', { text: 'Скрывать на страницах аниме' }), h('span', { class: 'mal-sw' }, hideChk, h('i'))),
+      h('div', { class: 'mal-w-row' }, h('span', { text: 'Копия настроек' }),
+        h('span', null,
+          h('button', { class: 'mal-w-b', type: 'button', text: 'Сохранить', title: 'Скачать файл с выбранными тайтлами, сдвигами и темой', onclick: exportBackup }), ' ',
+          h('button', { class: 'mal-w-b', type: 'button', text: 'Загрузить', title: 'Восстановить из файла', onclick: importBackup }))),
+      RESTORED ? h('div', { class: 'mal-w-sub', text: 'Данные восстановлены из автоматической копии (' + RESTORED + ').' }) : null,
+      h('div', { class: 'mal-w-sub' },
+        h('a', { href: 'https://github.com/M0nsh3r1/animevost-mal', target: '_blank', rel: 'noopener', text: 'GitHub' }), ' · ',
+        h('a', { href: 'https://github.com/M0nsh3r1/animevost-mal/issues', target: '_blank', rel: 'noopener', text: 'Сообщить об ошибке' })));
+
+    btn.addEventListener('click', (e) => { e.stopPropagation(); root.classList.toggle('open'); });
+    document.addEventListener('click', (e) => { if (!root.contains(e.target)) root.classList.remove('open'); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') root.classList.remove('open'); });
+
+    root.append(btn, pop);
+    document.body.append(root);
+    syncRows();
+    layout();
+    window.addEventListener('resize', layout);
+    window.addEventListener('load', layout);
+    setTimeout(layout, 600);
+    setTimeout(layout, 2000);
+    const tl = document.querySelector('.topLine');
+    if (tl && window.ResizeObserver) new ResizeObserver(layout).observe(tl);
+  }
+
+  // своя стрелка у названий (старая картинка с контуром скрывается в тёмных темах)
+  function addChevrons() {
+    document.querySelectorAll('.shortstoryHead').forEach((hd) => {
+      const t = hd.querySelector('h1, h2');
+      if (t && !t.querySelector('mal-chev')) t.prepend(document.createElement('mal-chev'));
+    });
+  }
+
   function main() {
     if (location.pathname === '/mal-auth') { handleCallback(); return; }
+
+    buildWidget();
+    if (!ENABLED) return;     // скрипт выключен: остаётся только кнопка в углу
+    addChevrons();
 
     const h1 = document.querySelector('.shortstoryHead h1');
     const postId = (location.pathname.match(/\/(\d+)-/) || [])[1];
@@ -435,15 +742,9 @@
     /* ---------- панель ---------- */
     const themeSel = h('select', { title: 'Тема оформления' },
       Object.entries(THEMES).map(([k, t]) => h('option', { value: k, text: t.name })));
-    themeSel.value = THEMES[GM_getValue('theme', 'light')] ? GM_getValue('theme', 'light') : 'light';
-    themeSel.addEventListener('change', () => { GM_setValue('theme', themeSel.value); applyTheme(); syncRe(); });
-
     const reChk = h('input', { type: 'checkbox' });
-    reChk.checked = GM_getValue('recolor', true);
-    reChk.addEventListener('change', () => { GM_setValue('recolor', reChk.checked); applyTheme(); });
     const reLbl = h('label', { title: 'Перекрашивать весь сайт, а не только эту панель' }, reChk, 'весь сайт');
-    function syncRe() { reLbl.style.display = themeSel.value === 'light' ? 'none' : ''; }
-    syncRe();
+    bindThemeControls(themeSel, reChk, reLbl);
 
     const panel = h('div', { id: 'mal-panel' });
     const body = h('div');
@@ -465,7 +766,7 @@
     const offKey = 'off:' + postId;
     const candKey = 'cand:' + postId;
 
-    function choose(id) { GM_setValue(mapKey, id); render(); }
+    function choose(id) { sv(mapKey, id); render(); }
 
     function pasteRow() {
       const inp = h('input', { type: 'text', placeholder: 'ссылка на страницу MAL', size: '30' });
@@ -477,7 +778,7 @@
             if (m) choose(+m[1]); else inp.style.borderColor = 'red';
           },
         }),
-        h('button', { class: 'mal-btn ghost', text: 'Искать заново', onclick: () => { GM_deleteValue(candKey); render(); } }));
+        h('button', { class: 'mal-btn ghost', text: 'Искать заново', onclick: () => { dv(candKey); render(); } }));
     }
 
     function showCands(list) {
@@ -502,7 +803,7 @@
       body.textContent = 'Ищу на MAL…';
       let list = [];
       try { list = await findCandidates(); } catch (e) { /* ignore */ }
-      if (list.length) GM_setValue(candKey, { t: Date.now(), list });
+      if (list.length) sv(candKey, { t: Date.now(), list });
       showCands(list);
     }
 
@@ -592,7 +893,7 @@
           try {
             const r = await malApi('PATCH', '/anime/' + id + '/my_list_status', b);
             data.ls = { status: r.status, score: r.score, num_episodes_watched: r.num_episodes_watched };
-            GM_setValue(detKey, data);
+            sv(detKey, data);
             refreshSeen();
             say('✓ Сохранено: ' + r.num_episodes_watched + (total ? '/' + total : '') + ' эп.', true);
           } catch (e) { say(e.message, false); }
@@ -630,7 +931,7 @@
       statusSel.addEventListener('change', save);
       scoreSel.addEventListener('change', save);
       watched.addEventListener('change', () => { normalize(); saveLater(); });
-      offset.addEventListener('change', () => { GM_setValue(offKey, parseInt(offset.value, 10) || 0); updateMark(); refreshSeen(); });
+      offset.addEventListener('change', () => { sv(offKey, parseInt(offset.value, 10) || 0); updateMark(); refreshSeen(); });
       epListeners.length = 0;
       epListeners.push(updateMark, refreshSeen);
       updateMark();
@@ -655,7 +956,7 @@
       track.textContent = '';
       const link = h('a', { href: 'https://myanimelist.net/anime/' + id, target: '_blank', rel: 'noopener', text: 'MAL #' + id });
       body.append(h('div', { class: 'mal-row' }, link,
-        h('button', { class: 'mal-btn ghost', text: 'Сменить', onclick: () => { GM_deleteValue(mapKey); render(); } })));
+        h('button', { class: 'mal-btn ghost', text: 'Сменить', onclick: () => { dv(mapKey); render(); } })));
       const setTitle = (d) => { link.textContent = d.title + ' (' + (d.type || '?') + ', ' + (d.total ? d.total : '?') + ' эп.)'; };
 
       if (!GM_getValue('mal_client_id')) {
@@ -677,7 +978,7 @@
       try {
         const d = await malApi('GET', '/anime/' + id + '?fields=title,media_type,num_episodes,my_list_status');
         const data = { title: d.title, type: (d.media_type || '').toUpperCase(), total: d.num_episodes || 0, ls: d.my_list_status || {} };
-        GM_setValue(detKey, data);
+        sv(detKey, data);
         setTitle(data);
         if (!state.dirty) buildTracker(id, data, state);
       } catch (e) {
